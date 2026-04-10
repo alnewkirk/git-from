@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  syntax:
+    name: syntax
+    runs-on: ubuntu-24.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends bats git rsync ca-certificates
+      - name: bash -n bin/git-from
+        run: bash -n bin/git-from
+      - name: bin/git-from --version
+        run: bin/git-from --version
+      - name: bin/git-from --help
+        run: bin/git-from --help | head -20
+
+  bats:
+    name: bats
+    runs-on: ubuntu-24.04
+    needs: syntax
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y --no-install-recommends bats git rsync ca-certificates
+      - name: bats tests/
+        run: bats tests/

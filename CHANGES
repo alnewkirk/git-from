@@ -1,3 +1,8 @@
+1.1.0 2026-04-10
+
+- [feature] Standardize clone storage
+- [feature] Support shallow cloning
+
 1.0.0 2026-04-09
 
 - [update] Release 1.0.0

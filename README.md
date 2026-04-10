@@ -53,7 +53,15 @@ Where `<source>` is anything `git clone` accepts (URL, local path, etc.).
   implicit `$PWD` default.
 - `GIT_FROM_CLONE_DIR` — directory to clone into. Defaults to a fresh
   `mktemp -d` that is removed on exit. When set, the directory is left
-  intact on exit.
+  intact on exit. Takes priority over `GIT_FROM_CLONE_ROOT`.
+- `GIT_FROM_CLONE_ROOT` — root directory for structured clones. When set,
+  the clone path is computed as `$GIT_FROM_CLONE_ROOT/<host>/<path>`.
+  Only SSH (`git@host:path`) and HTTPS URLs are supported for path
+  derivation. Existing clones with a matching `origin` are silently reused
+  without `--force`; with `--force`, `git pull --ff-only` refreshes the
+  clone first.
+- `GIT_FROM_DEPTH` — clone depth passed to `git clone --depth`. Defaults
+  to `1` (shallow clone). Set to `0` or empty for a full (unshallow) clone.
 - `GIT_FROM_DEBUG` — when set to any non-empty value, `git-from` writes
   verbose debugging information to stderr: the resolved source and target,
   the clone directory, the merged include / exclude / perform arrays, the
