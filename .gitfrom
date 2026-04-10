@@ -1,0 +1,6 @@
+# Example .gitfrom for the git-from project itself.
+# Running `git from <this-repo>` will install the script and its docs.
+include=bin/git-from
+include=README.md
+perform=chmod +x $TARGET/bin/git-from
+perform=echo "git-from installed at $TARGET/bin/git-from"

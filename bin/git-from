@@ -1,0 +1,696 @@
+#!/usr/bin/env bash
+#
+# git-from — selectively copy files from a Git repository.
+#
+# Clones a repo to a temporary or user-specified directory, reads directives
+# from a `.gitfrom` config (include/exclude/perform/source/target), copies
+# matching files to a target directory via rsync, then evaluates each
+# `perform` directive as Bash with $SOURCE and $TARGET exported.
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Program variables
+# ---------------------------------------------------------------------------
+
+GITFROM_VARS_PROG=$(basename "$0")
+GITFROM_VARS_SVER="1.0.0"
+GITFROM_VARS_HELP=0
+GITFROM_VARS_CLI_CMD="$GITFROM_VARS_PROG"
+
+# ---------------------------------------------------------------------------
+# Path / configuration variables (overridable via environment)
+# ---------------------------------------------------------------------------
+
+GITFROM_PATH_CLONE_DIR=${GIT_FROM_CLONE_DIR:-}
+GITFROM_PATH_DEFAULT_SOURCE=${GIT_FROM_SOURCE:-}
+GITFROM_PATH_DEFAULT_TARGET=${GIT_FROM_TARGET:-}
+
+GITFROM_VARS_DEBUG=${GIT_FROM_DEBUG:-}
+GITFROM_VARS_GIT_PREFIX=${GIT_PREFIX:-}
+
+# ---------------------------------------------------------------------------
+# Runtime state
+# ---------------------------------------------------------------------------
+
+declare -a GITFROM_VARS_CLI_INCLUDES=()
+declare -a GITFROM_VARS_CLI_EXCLUDES=()
+declare -a GITFROM_VARS_CLI_PERFORMS=()
+GITFROM_VARS_CLI_SOURCE=""
+GITFROM_VARS_CLI_TARGET=""
+GITFROM_VARS_CLI_USING=""
+GITFROM_VARS_CLI_FORCE=0
+GITFROM_VARS_CLI_KEEP=""
+GITFROM_VARS_CLI_HAS_DIRECTIVE=0
+
+declare -a GITFROM_VARS_FILE_INCLUDES=()
+declare -a GITFROM_VARS_FILE_EXCLUDES=()
+declare -a GITFROM_VARS_FILE_PERFORMS=()
+GITFROM_VARS_FILE_SOURCE=""
+GITFROM_VARS_FILE_TARGET=""
+GITFROM_VARS_FILE_KEEP=""
+
+declare -a GITFROM_VARS_INCLUDES=()
+declare -a GITFROM_VARS_EXCLUDES=()
+declare -a GITFROM_VARS_PERFORMS=()
+
+GITFROM_VARS_SOURCE_ARG=""
+GITFROM_VARS_TARGET_DIR=""
+GITFROM_VARS_CLONE_DIR=""
+GITFROM_VARS_CLONE_DIR_IS_TEMP=0
+GITFROM_VARS_KEEP=""
+
+declare -a GITFROM_VARS_RSYNC_ARGS=()
+
+# ---------------------------------------------------------------------------
+# Utility functions
+# ---------------------------------------------------------------------------
+
+function gitfrom_set_error_message() {
+  local message=$1
+  local code=${2:-1}
+  printf '%s: error: %s\n' "$GITFROM_VARS_PROG" "$message" >&2
+  exit "$code"
+}
+
+function gitfrom_set_debug() {
+  [ -n "$GITFROM_VARS_DEBUG" ] || return 0
+  printf '%s: debug: %s\n' "$GITFROM_VARS_PROG" "$*" >&2
+}
+
+function gitfrom_set_debug_array() {
+  [ -n "$GITFROM_VARS_DEBUG" ] || return 0
+  local label=$1
+  shift
+  if [ "$#" -eq 0 ]; then
+    printf '%s: debug: %s: (empty)\n' "$GITFROM_VARS_PROG" "$label" >&2
+    return 0
+  fi
+  local i=0
+  while [ "$#" -gt 0 ]; do
+    printf '%s: debug: %s[%d]=%s\n' "$GITFROM_VARS_PROG" "$label" "$i" "$1" >&2
+    i=$((i + 1))
+    shift
+  done
+}
+
+function gitfrom_get_input_for_value() {
+  local label=$1
+  local value=$2
+  if [ -z "$value" ]; then
+    echo "$label value cannot be empty" >&2
+    return 1
+  fi
+  echo "$value"
+  return 0
+}
+
+# Normalize a `keep` strategy value. Accepts both git-idiomatic forms
+# (`ours` / `theirs`) and directional aliases (`left` / `right`). Echoes
+# the canonical value (`ours` or `theirs`) on success.
+function gitfrom_get_input_for_keep() {
+  local value=$1
+  case "$value" in
+    ours|left)    echo "ours"   ; return 0 ;;
+    theirs|right) echo "theirs" ; return 0 ;;
+    "")
+      echo "--keep value cannot be empty" >&2
+      return 1
+      ;;
+    *)
+      echo "--keep must be one of: ours, theirs, left, right (got: $value)" >&2
+      return 1
+      ;;
+  esac
+}
+
+function gitfrom_get_dir_is_empty() {
+  [ -d "$1" ] || return 0
+  local entry
+  for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [ -e "$entry" ] && return 1
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Argument parsing & config loading
+# ---------------------------------------------------------------------------
+
+function gitfrom_set_parse_args() {
+  local _v
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --help|-h)
+        GITFROM_VARS_HELP=1
+        gitfrom_cmd_get_help
+        exit 0
+        ;;
+      --version)
+        gitfrom_cmd_get_version
+        ;;
+      --source)
+        [ $# -ge 2 ] || gitfrom_set_error_message "--source requires a value"
+        GITFROM_VARS_CLI_SOURCE=$(gitfrom_get_input_for_value "--source" "$2") \
+          || gitfrom_set_error_message "--source value cannot be empty"
+        GITFROM_VARS_CLI_HAS_DIRECTIVE=1
+        shift 2
+        ;;
+      --source=*)
+        GITFROM_VARS_CLI_SOURCE=$(gitfrom_get_input_for_value "--source" "${1#--source=}") \
+          || gitfrom_set_error_message "--source value cannot be empty"
+        GITFROM_VARS_CLI_HAS_DIRECTIVE=1
+        shift
+        ;;
+      --target)
+        [ $# -ge 2 ] || gitfrom_set_error_message "--target requires a value"
+        GITFROM_VARS_CLI_TARGET=$(gitfrom_get_input_for_value "--target" "$2") \
+          || gitfrom_set_error_message "--target value cannot be empty"
+        GITFROM_VARS_CLI_HAS_DIRECTIVE=1
+        shift 2
+        ;;
+      --target=*)
+        GITFROM_VARS_CLI_TARGET=$(gitfrom_get_input_for_value "--target" "${1#--target=}") \
+          || gitfrom_set_error_message "--target value cannot be empty"
+        GITFROM_VARS_CLI_HAS_DIRECTIVE=1
+        shift
+        ;;
+      --include)
+        [ $# -ge 2 ] || gitfrom_set_error_message "--include requires a value"
+        _v=$(gitfrom_get_input_for_value "--include" "$2") \
+          || gitfrom_set_error_message "--include value cannot be empty"
+        GITFROM_VARS_CLI_INCLUDES+=("$_v")
+        GITFROM_VARS_CLI_HAS_DIRECTIVE=1
+        shift 2
+        ;;
+      --include=*)
+        _v=$(gitfrom_get_input_for_value "--include" "${1#--include=}") \
+          || gitfrom_set_error_message "--include value cannot be empty"
+        GITFROM_VARS_CLI_INCLUDES+=("$_v")
+        GITFROM_VARS_CLI_HAS_DIRECTIVE=1
+        shift
+        ;;
+      --exclude)
+        [ $# -ge 2 ] || gitfrom_set_error_message "--exclude requires a value"
+        _v=$(gitfrom_get_input_for_value "--exclude" "$2") \
+          || gitfrom_set_error_message "--exclude value cannot be empty"
+        GITFROM_VARS_CLI_EXCLUDES+=("$_v")
+        GITFROM_VARS_CLI_HAS_DIRECTIVE=1
+        shift 2
+        ;;
+      --exclude=*)
+        _v=$(gitfrom_get_input_for_value "--exclude" "${1#--exclude=}") \
+          || gitfrom_set_error_message "--exclude value cannot be empty"
+        GITFROM_VARS_CLI_EXCLUDES+=("$_v")
+        GITFROM_VARS_CLI_HAS_DIRECTIVE=1
+        shift
+        ;;
+      --perform)
+        [ $# -ge 2 ] || gitfrom_set_error_message "--perform requires a value"
+        _v=$(gitfrom_get_input_for_value "--perform" "$2") \
+          || gitfrom_set_error_message "--perform value cannot be empty"
+        GITFROM_VARS_CLI_PERFORMS+=("$_v")
+        GITFROM_VARS_CLI_HAS_DIRECTIVE=1
+        shift 2
+        ;;
+      --perform=*)
+        _v=$(gitfrom_get_input_for_value "--perform" "${1#--perform=}") \
+          || gitfrom_set_error_message "--perform value cannot be empty"
+        GITFROM_VARS_CLI_PERFORMS+=("$_v")
+        GITFROM_VARS_CLI_HAS_DIRECTIVE=1
+        shift
+        ;;
+      --using)
+        [ $# -ge 2 ] || gitfrom_set_error_message "--using requires a value"
+        GITFROM_VARS_CLI_USING=$(gitfrom_get_input_for_value "--using" "$2") \
+          || gitfrom_set_error_message "--using value cannot be empty"
+        shift 2
+        ;;
+      --using=*)
+        GITFROM_VARS_CLI_USING=$(gitfrom_get_input_for_value "--using" "${1#--using=}") \
+          || gitfrom_set_error_message "--using value cannot be empty"
+        shift
+        ;;
+      --force)
+        GITFROM_VARS_CLI_FORCE=1
+        shift
+        ;;
+      --keep)
+        [ $# -ge 2 ] || gitfrom_set_error_message "--keep requires a value"
+        GITFROM_VARS_CLI_KEEP=$(gitfrom_get_input_for_keep "$2") \
+          || gitfrom_set_error_message "--keep value invalid"
+        shift 2
+        ;;
+      --keep=*)
+        GITFROM_VARS_CLI_KEEP=$(gitfrom_get_input_for_keep "${1#--keep=}") \
+          || gitfrom_set_error_message "--keep value invalid"
+        shift
+        ;;
+      --)
+        shift
+        if [ $# -ge 1 ] && [ -z "$GITFROM_VARS_SOURCE_ARG" ]; then
+          GITFROM_VARS_SOURCE_ARG=$1
+          shift
+        fi
+        ;;
+      -*)
+        gitfrom_set_error_message "unknown option: $1"
+        ;;
+      *)
+        if [ -z "$GITFROM_VARS_SOURCE_ARG" ]; then
+          GITFROM_VARS_SOURCE_ARG=$1
+        else
+          gitfrom_set_error_message "unexpected positional argument: $1"
+        fi
+        shift
+        ;;
+    esac
+  done
+  if [ -n "$GITFROM_VARS_CLI_SOURCE" ]; then
+    GITFROM_VARS_SOURCE_ARG=$GITFROM_VARS_CLI_SOURCE
+  fi
+}
+
+function gitfrom_set_parse_config() {
+  local file=$1
+  GITFROM_VARS_FILE_INCLUDES=()
+  GITFROM_VARS_FILE_EXCLUDES=()
+  GITFROM_VARS_FILE_PERFORMS=()
+  GITFROM_VARS_FILE_SOURCE=""
+  GITFROM_VARS_FILE_TARGET=""
+  GITFROM_VARS_FILE_KEEP=""
+  [ -f "$file" ] || return 0
+  local line key value
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line#"${line%%[![:space:]]*}"}
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+    case "$line" in
+      *=*) ;;
+      *) gitfrom_set_error_message "invalid .gitfrom line in $file: $line" ;;
+    esac
+    key=${line%%=*}
+    value=${line#*=}
+    key=${key%"${key##*[![:space:]]}"}
+    case "$key" in
+      include) GITFROM_VARS_FILE_INCLUDES+=("$value") ;;
+      exclude) GITFROM_VARS_FILE_EXCLUDES+=("$value") ;;
+      perform) GITFROM_VARS_FILE_PERFORMS+=("$value") ;;
+      source)  GITFROM_VARS_FILE_SOURCE=$value ;;
+      target)  GITFROM_VARS_FILE_TARGET=$value ;;
+      keep)
+        GITFROM_VARS_FILE_KEEP=$(gitfrom_get_input_for_keep "$value") \
+          || gitfrom_set_error_message "invalid 'keep' value in $file: $value"
+        ;;
+      *) gitfrom_set_error_message "unknown directive '$key' in $file" ;;
+    esac
+  done < "$file"
+}
+
+# ---------------------------------------------------------------------------
+# Source / target / clone resolution
+# ---------------------------------------------------------------------------
+
+function gitfrom_set_honor_git_prefix() {
+  [ -n "$GITFROM_VARS_GIT_PREFIX" ] || return 0
+  local original="$PWD/${GITFROM_VARS_GIT_PREFIX%/}"
+  if [ -d "$original" ]; then
+    gitfrom_set_debug "GIT_PREFIX set; restoring original cwd: $original"
+    cd "$original" || gitfrom_set_error_message "failed to cd to original cwd ($original)"
+  fi
+}
+
+function gitfrom_set_resolve_source() {
+  if [ -n "$GITFROM_VARS_SOURCE_ARG" ]; then
+    gitfrom_set_debug "source resolved from CLI/positional: $GITFROM_VARS_SOURCE_ARG"
+    return 0
+  fi
+  if [ -n "$GITFROM_VARS_CLI_USING" ]; then
+    [ -f "$GITFROM_VARS_CLI_USING" ] \
+      || gitfrom_set_error_message "--using file not found: $GITFROM_VARS_CLI_USING"
+    gitfrom_set_parse_config "$GITFROM_VARS_CLI_USING"
+    if [ -n "$GITFROM_VARS_FILE_SOURCE" ]; then
+      GITFROM_VARS_SOURCE_ARG=$GITFROM_VARS_FILE_SOURCE
+      gitfrom_set_debug "source resolved from --using ($GITFROM_VARS_CLI_USING) source= directive: $GITFROM_VARS_SOURCE_ARG"
+      return 0
+    fi
+  fi
+  if [ -n "$GITFROM_PATH_DEFAULT_SOURCE" ]; then
+    GITFROM_VARS_SOURCE_ARG=$GITFROM_PATH_DEFAULT_SOURCE
+    gitfrom_set_debug "source resolved from \$GIT_FROM_SOURCE: $GITFROM_VARS_SOURCE_ARG"
+    return 0
+  fi
+  GITFROM_VARS_HELP=0
+  gitfrom_cmd_get_help >&2
+  exit 2
+}
+
+function gitfrom_set_cleanup() {
+  if [ "$GITFROM_VARS_CLONE_DIR_IS_TEMP" -eq 1 ] \
+      && [ -n "$GITFROM_VARS_CLONE_DIR" ] \
+      && [ -d "$GITFROM_VARS_CLONE_DIR" ]; then
+    rm -rf "$GITFROM_VARS_CLONE_DIR"
+  fi
+}
+
+function gitfrom_set_clone_source() {
+  if [ -n "$GITFROM_PATH_CLONE_DIR" ]; then
+    GITFROM_VARS_CLONE_DIR=$GITFROM_PATH_CLONE_DIR
+    GITFROM_VARS_CLONE_DIR_IS_TEMP=0
+    gitfrom_set_debug "GIT_FROM_CLONE_DIR set; clone dir = $GITFROM_VARS_CLONE_DIR (persistent)"
+    if [ -e "$GITFROM_VARS_CLONE_DIR" ] && [ ! -d "$GITFROM_VARS_CLONE_DIR" ]; then
+      gitfrom_set_error_message "\$GIT_FROM_CLONE_DIR ($GITFROM_VARS_CLONE_DIR) exists but is not a directory"
+    fi
+    if gitfrom_get_dir_is_empty "$GITFROM_VARS_CLONE_DIR"; then
+      mkdir -p "$GITFROM_VARS_CLONE_DIR"
+      git clone -- "$GITFROM_VARS_SOURCE_ARG" "$GITFROM_VARS_CLONE_DIR" >&2 \
+        || gitfrom_set_error_message "git clone failed"
+    else
+      [ "$GITFROM_VARS_CLI_FORCE" -eq 1 ] \
+        || gitfrom_set_error_message "\$GIT_FROM_CLONE_DIR ($GITFROM_VARS_CLONE_DIR) is non-empty; pass --force to reuse and pull latest"
+      [ -d "$GITFROM_VARS_CLONE_DIR/.git" ] \
+        || gitfrom_set_error_message "\$GIT_FROM_CLONE_DIR ($GITFROM_VARS_CLONE_DIR) is non-empty and not a git repository"
+      local existing_remote
+      existing_remote=$(git -C "$GITFROM_VARS_CLONE_DIR" remote get-url origin 2>/dev/null || true)
+      [ -n "$existing_remote" ] \
+        || gitfrom_set_error_message "\$GIT_FROM_CLONE_DIR ($GITFROM_VARS_CLONE_DIR) has no 'origin' remote"
+      [ "$existing_remote" = "$GITFROM_VARS_SOURCE_ARG" ] \
+        || gitfrom_set_error_message "\$GIT_FROM_CLONE_DIR ($GITFROM_VARS_CLONE_DIR) origin ($existing_remote) does not match source ($GITFROM_VARS_SOURCE_ARG)"
+      git -C "$GITFROM_VARS_CLONE_DIR" pull --ff-only >&2 \
+        || gitfrom_set_error_message "failed to pull latest into $GITFROM_VARS_CLONE_DIR"
+    fi
+  else
+    GITFROM_VARS_CLONE_DIR=$(mktemp -d 2>/dev/null || mktemp -d -t git-from)
+    GITFROM_VARS_CLONE_DIR_IS_TEMP=1
+    trap gitfrom_set_cleanup EXIT INT TERM
+    gitfrom_set_debug "clone dir = $GITFROM_VARS_CLONE_DIR (temporary, will be removed on exit)"
+    git clone -- "$GITFROM_VARS_SOURCE_ARG" "$GITFROM_VARS_CLONE_DIR" >&2 \
+      || gitfrom_set_error_message "git clone failed"
+  fi
+  gitfrom_set_debug "clone complete: $GITFROM_VARS_CLONE_DIR"
+}
+
+function gitfrom_set_resolve_directives() {
+  local cfg=""
+  if [ "$GITFROM_VARS_CLI_HAS_DIRECTIVE" -eq 0 ]; then
+    if [ -n "$GITFROM_VARS_CLI_USING" ]; then
+      cfg=$GITFROM_VARS_CLI_USING
+      [ -f "$cfg" ] || gitfrom_set_error_message "--using file not found: $cfg"
+    elif [ -f "$GITFROM_VARS_CLONE_DIR/.gitfrom" ]; then
+      cfg="$GITFROM_VARS_CLONE_DIR/.gitfrom"
+    fi
+  else
+    if [ -n "$GITFROM_VARS_CLI_USING" ]; then
+      cfg=$GITFROM_VARS_CLI_USING
+      [ -f "$cfg" ] || gitfrom_set_error_message "--using file not found: $cfg"
+    fi
+  fi
+  [ -n "$cfg" ] && gitfrom_set_parse_config "$cfg"
+
+  GITFROM_VARS_INCLUDES=()
+  if [ "${#GITFROM_VARS_CLI_INCLUDES[@]}" -gt 0 ]; then
+    GITFROM_VARS_INCLUDES=("${GITFROM_VARS_CLI_INCLUDES[@]}")
+  elif [ "${#GITFROM_VARS_FILE_INCLUDES[@]}" -gt 0 ]; then
+    GITFROM_VARS_INCLUDES=("${GITFROM_VARS_FILE_INCLUDES[@]}")
+  fi
+
+  GITFROM_VARS_EXCLUDES=()
+  if [ "${#GITFROM_VARS_CLI_EXCLUDES[@]}" -gt 0 ]; then
+    GITFROM_VARS_EXCLUDES=("${GITFROM_VARS_CLI_EXCLUDES[@]}")
+  elif [ "${#GITFROM_VARS_FILE_EXCLUDES[@]}" -gt 0 ]; then
+    GITFROM_VARS_EXCLUDES=("${GITFROM_VARS_FILE_EXCLUDES[@]}")
+  fi
+
+  GITFROM_VARS_PERFORMS=()
+  if [ "${#GITFROM_VARS_CLI_PERFORMS[@]}" -gt 0 ]; then
+    GITFROM_VARS_PERFORMS=("${GITFROM_VARS_CLI_PERFORMS[@]}")
+  elif [ "${#GITFROM_VARS_FILE_PERFORMS[@]}" -gt 0 ]; then
+    GITFROM_VARS_PERFORMS=("${GITFROM_VARS_FILE_PERFORMS[@]}")
+  fi
+
+  GITFROM_VARS_KEEP=""
+  if [ -n "$GITFROM_VARS_CLI_KEEP" ]; then
+    GITFROM_VARS_KEEP=$GITFROM_VARS_CLI_KEEP
+    gitfrom_set_debug "merge strategy resolved from --keep: $GITFROM_VARS_KEEP"
+  elif [ -n "$GITFROM_VARS_FILE_KEEP" ]; then
+    GITFROM_VARS_KEEP=$GITFROM_VARS_FILE_KEEP
+    gitfrom_set_debug "merge strategy resolved from config keep= directive: $GITFROM_VARS_KEEP"
+  fi
+
+  if [ -n "$GITFROM_VARS_CLI_TARGET" ]; then
+    GITFROM_VARS_TARGET_DIR=$GITFROM_VARS_CLI_TARGET
+    gitfrom_set_debug "target resolved from --target: $GITFROM_VARS_TARGET_DIR"
+  elif [ -n "$GITFROM_VARS_FILE_TARGET" ]; then
+    GITFROM_VARS_TARGET_DIR=$GITFROM_VARS_FILE_TARGET
+    gitfrom_set_debug "target resolved from config target= directive: $GITFROM_VARS_TARGET_DIR"
+  elif [ -n "$GITFROM_PATH_DEFAULT_TARGET" ]; then
+    GITFROM_VARS_TARGET_DIR=$GITFROM_PATH_DEFAULT_TARGET
+    gitfrom_set_debug "target resolved from \$GIT_FROM_TARGET: $GITFROM_VARS_TARGET_DIR"
+  else
+    GITFROM_VARS_TARGET_DIR=$PWD
+    gitfrom_set_debug "target resolved from \$PWD default: $GITFROM_VARS_TARGET_DIR"
+  fi
+
+  local inc git_explicit=0
+  if [ "${#GITFROM_VARS_INCLUDES[@]}" -gt 0 ]; then
+    for inc in "${GITFROM_VARS_INCLUDES[@]}"; do
+      inc=${inc#./}
+      inc=${inc%/}
+      case "$inc" in
+        .git|.git/*) git_explicit=1 ;;
+      esac
+    done
+  fi
+  [ "$git_explicit" -eq 0 ] && GITFROM_VARS_EXCLUDES+=(".git")
+
+  local abs_target abs_clone
+  mkdir -p "$GITFROM_VARS_TARGET_DIR" 2>/dev/null || true
+  abs_target=$(cd "$GITFROM_VARS_TARGET_DIR" 2>/dev/null && pwd || printf '%s' "$GITFROM_VARS_TARGET_DIR")
+  abs_clone=$(cd "$GITFROM_VARS_CLONE_DIR" 2>/dev/null && pwd || printf '%s' "$GITFROM_VARS_CLONE_DIR")
+  if [ "$abs_target" = "$abs_clone" ]; then
+    gitfrom_set_error_message "target ($GITFROM_VARS_TARGET_DIR) and clone directory ($GITFROM_VARS_CLONE_DIR) resolve to the same path"
+  fi
+
+  gitfrom_set_debug "resolved source (clone dir) = $abs_clone"
+  gitfrom_set_debug "resolved target             = $abs_target"
+  gitfrom_set_debug_array "include" "${GITFROM_VARS_INCLUDES[@]+"${GITFROM_VARS_INCLUDES[@]}"}"
+  gitfrom_set_debug_array "exclude" "${GITFROM_VARS_EXCLUDES[@]+"${GITFROM_VARS_EXCLUDES[@]}"}"
+  gitfrom_set_debug_array "perform" "${GITFROM_VARS_PERFORMS[@]+"${GITFROM_VARS_PERFORMS[@]}"}"
+}
+
+# ---------------------------------------------------------------------------
+# Copy & perform
+# ---------------------------------------------------------------------------
+
+function gitfrom_set_rsync_args() {
+  GITFROM_VARS_RSYNC_ARGS=(-a)
+  # Left-precedence merge: skip files that already exist in the target.
+  if [ "$GITFROM_VARS_KEEP" = "ours" ]; then
+    GITFROM_VARS_RSYNC_ARGS+=(--ignore-existing)
+  fi
+  local pat
+  if [ "${#GITFROM_VARS_INCLUDES[@]}" -eq 0 ]; then
+    if [ "${#GITFROM_VARS_EXCLUDES[@]}" -gt 0 ]; then
+      for pat in "${GITFROM_VARS_EXCLUDES[@]}"; do
+        GITFROM_VARS_RSYNC_ARGS+=(--exclude="$pat")
+      done
+    fi
+    return
+  fi
+  if [ "${#GITFROM_VARS_EXCLUDES[@]}" -gt 0 ]; then
+    for pat in "${GITFROM_VARS_EXCLUDES[@]}"; do
+      GITFROM_VARS_RSYNC_ARGS+=(--exclude="$pat")
+    done
+  fi
+  for pat in "${GITFROM_VARS_INCLUDES[@]}"; do
+    pat=${pat#./}
+    pat=${pat%/}
+    [ -z "$pat" ] && continue
+    local rest=$pat
+    local prefix=""
+    while [ "$rest" != "${rest%/*}" ]; do
+      local head=${rest%%/*}
+      prefix="${prefix}${head}/"
+      GITFROM_VARS_RSYNC_ARGS+=(--include="$prefix")
+      rest=${rest#*/}
+    done
+    GITFROM_VARS_RSYNC_ARGS+=(--include="$pat")
+    GITFROM_VARS_RSYNC_ARGS+=(--include="$pat/**")
+  done
+  GITFROM_VARS_RSYNC_ARGS+=(--exclude='*')
+}
+
+function gitfrom_get_planned_files() {
+  # Pass -I (--ignore-times) so rsync reports every file matched by the
+  # include/exclude filters, even ones whose size+mtime quick-check would
+  # otherwise decide are up-to-date. The real copy in gitfrom_set_copy keeps
+  # the quick-check optimization; this only affects the dry-run that drives
+  # the preflight overwrite check.
+  local out rc=0
+  out=$(rsync --dry-run -I --out-format='%n' "${GITFROM_VARS_RSYNC_ARGS[@]}" \
+    "$GITFROM_VARS_CLONE_DIR"/ "$GITFROM_VARS_TARGET_DIR"/ 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$out" >&2
+    gitfrom_set_error_message "rsync dry-run failed (exit $rc)"
+  fi
+  printf '%s\n' "$out" | awk '!/\/$/ && NF'
+}
+
+function gitfrom_set_preflight_check() {
+  # The user has explicitly opted into a conflict resolution strategy via
+  # --force or --keep, so the safety check is unnecessary.
+  if [ "$GITFROM_VARS_CLI_FORCE" -eq 1 ] || [ -n "$GITFROM_VARS_KEEP" ]; then
+    return 0
+  fi
+  [ -d "$GITFROM_VARS_TARGET_DIR" ] || return 0
+  local conflicts=""
+  local rel
+  while IFS= read -r rel; do
+    [ -z "$rel" ] && continue
+    if [ -e "$GITFROM_VARS_TARGET_DIR/$rel" ] || [ -L "$GITFROM_VARS_TARGET_DIR/$rel" ]; then
+      conflicts+="  $GITFROM_VARS_TARGET_DIR/$rel"$'\n'
+    fi
+  done < <(gitfrom_get_planned_files)
+  if [ -n "$conflicts" ]; then
+    printf '%s: refusing to overwrite existing files (use --force or --keep ours/theirs):\n%s' \
+      "$GITFROM_VARS_PROG" "$conflicts" >&2
+    exit 1
+  fi
+}
+
+function gitfrom_set_copy() {
+  mkdir -p "$GITFROM_VARS_TARGET_DIR"
+  gitfrom_set_debug_array "rsync" "${GITFROM_VARS_RSYNC_ARGS[@]}"
+  gitfrom_set_debug "running: rsync <args> $GITFROM_VARS_CLONE_DIR/ $GITFROM_VARS_TARGET_DIR/"
+  rsync "${GITFROM_VARS_RSYNC_ARGS[@]}" \
+    "$GITFROM_VARS_CLONE_DIR"/ "$GITFROM_VARS_TARGET_DIR"/
+}
+
+function gitfrom_set_run_performs() {
+  [ "${#GITFROM_VARS_PERFORMS[@]}" -eq 0 ] && return 0
+  local abs_target abs_source cmd rc
+  abs_target=$(cd "$GITFROM_VARS_TARGET_DIR" && pwd)
+  abs_source=$(cd "$GITFROM_VARS_CLONE_DIR" && pwd)
+  export SOURCE=$abs_source
+  export TARGET=$abs_target
+  gitfrom_set_debug "exporting SOURCE=$SOURCE TARGET=$TARGET for perform commands"
+  for cmd in "${GITFROM_VARS_PERFORMS[@]}"; do
+    gitfrom_set_debug "perform: $cmd"
+    if ! bash -c "$cmd"; then
+      rc=$?
+      gitfrom_set_error_message "perform failed (exit $rc): $cmd"
+    fi
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Command functions
+# ---------------------------------------------------------------------------
+
+function gitfrom_cmd_run() {
+  gitfrom_set_parse_args "$@"
+  gitfrom_set_honor_git_prefix
+  gitfrom_set_resolve_source
+  gitfrom_set_clone_source
+  gitfrom_set_resolve_directives
+  gitfrom_set_rsync_args
+  gitfrom_set_preflight_check
+  gitfrom_set_copy
+  gitfrom_set_run_performs
+  exit 0
+}
+
+function gitfrom_cmd_get_version() {
+  printf '%s %s\n' "$GITFROM_VARS_PROG" "$GITFROM_VARS_SVER"
+  exit 0
+}
+
+function gitfrom_cmd_get_help() {
+  cat << EOF
+Usage: git from <source> [options]
+       $GITFROM_VARS_PROG <source> [options]
+
+Selectively copy files from a Git repo using include/exclude/perform directives.
+See '$GITFROM_VARS_PROG --help' for the full reference.
+EOF
+  [[ $GITFROM_VARS_HELP -gt 0 ]] && cat << EOF
+
+Arguments:
+  <source>             Repo to clone (URL, path, or anything 'git clone' accepts).
+                       May also be supplied via --source.
+
+Options:
+  --source <repo>      Source repo (alternative to positional argument).
+  --target <dir>       Destination directory. Default: current working directory.
+  --include <pattern>  File / path / glob to include. Repeatable.
+  --exclude <pattern>  File / path / glob to exclude. Repeatable.
+  --perform <command>  Bash command to run after copying. Repeatable.
+                       \$SOURCE and \$TARGET are exported before evaluation.
+  --using <file>       Load directives from this .gitfrom instead of the
+                       source repo's .gitfrom.
+  --force              Overwrite existing files in target. With
+                       \$GIT_FROM_CLONE_DIR pointing to a non-empty dir, also
+                       pull latest into it instead of erroring.
+  --keep <strategy>    Conflict-resolution strategy on existing target files.
+                       Accepted values:
+                         ours   (or 'left')   keep existing files; only copy
+                                              files that don't already exist.
+                         theirs (or 'right')  let the source repo overwrite
+                                              existing files (same overwrite
+                                              behavior as --force, without the
+                                              clone-dir reuse semantics).
+  --help, -h           Show this help and exit.
+  --version            Show version and exit.
+
+Environment:
+  GIT_FROM_SOURCE      Default source repo (lowest-priority source mechanism).
+  GIT_FROM_TARGET      Default target directory (overrides \$PWD default).
+  GIT_FROM_CLONE_DIR   Directory to clone into. Defaults to a fresh
+                       'mktemp -d' that is removed on exit. When set, the
+                       directory is left intact on exit.
+  GIT_FROM_DEBUG       If non-empty, emit verbose debugging info on stderr.
+  GIT_PREFIX           Set automatically by git for '!'-prefixed aliases;
+                       restored as the working directory before resolving
+                       paths so aliases behave like direct invocations.
+
+Configuration file (.gitfrom):
+  Lines of the form key=value. Blank lines and '#' comments are ignored.
+  Recognized keys: include, exclude, perform, source, target, keep.
+  Repeated keys accumulate; perform commands run in declaration order.
+
+Override rules:
+  - If ANY directive flag (--include/--exclude/--perform/--source/--target)
+    is passed on the CLI, the source '.gitfrom' is NOT loaded at all.
+  - --using <file> replaces the source '.gitfrom' entirely.
+  - CLI flags always win over --using values.
+  - Source precedence: positional > --source > --using source= > \$GIT_FROM_SOURCE.
+  - Target precedence: --target > config target= > \$GIT_FROM_TARGET > \$PWD.
+  - '.git' is excluded by default unless explicitly included.
+
+This is "$GITFROM_VARS_PROG" version $GITFROM_VARS_SVER.
+EOF
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+if [ $# -eq 0 ]; then
+  GITFROM_VARS_CLI_CMD="$GITFROM_VARS_PROG"
+  GITFROM_VARS_HELP=0
+  gitfrom_cmd_get_help >&2
+  exit 2
+elif [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
+  GITFROM_VARS_CLI_CMD="$GITFROM_VARS_PROG --help"
+  GITFROM_VARS_HELP=1
+  gitfrom_cmd_get_help
+  exit 0
+elif [ "$1" = "--version" ]; then
+  GITFROM_VARS_CLI_CMD="$GITFROM_VARS_PROG --version"
+  gitfrom_cmd_get_version
+else
+  GITFROM_VARS_CLI_CMD="$GITFROM_VARS_PROG"
+  gitfrom_cmd_run "$@"
+fi
